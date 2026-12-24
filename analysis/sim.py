@@ -5,18 +5,16 @@
 
 Axes: x forward (the end without the tether ring, STL -Y), y left (STL +X), z up.
 
-Run:  cad run analysis/sim.py                      (PETG, parts flooded, 320 mm noodle, trims from the software)
-      cad run analysis/sim.py --pla --sealed --noodle-len=200 --noodle-hole=20 --no-trim
-
-  --pla            PLA instead of PETG
-  --sealed         air stays trapped in the 15 % gyroid infill (default: parts flooded through drain holes)
-  --noodle-len=MM  pool noodle length (default 320)
-  --noodle-hole=MM hole down the middle of the noodle (default 0: solid, as modelled)
-  --no-trim        motors exactly as wired (v13 original settings)
+Run:  uv run analysis/sim.py                      (PETG, parts flooded, 320 mm noodle, trims from the software)
+      uv run analysis/sim.py --pla --sealed --noodle-len=200 --noodle-hole=20 --no-trim
+      uv run analysis/sim.py --float --set pump_motor_kg=0.32      (only: does it float, and what noodle does it need?)
+      uv run analysis/sim.py --help
 """
+import argparse
 import json
 import math
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -28,14 +26,44 @@ import sim_core as sim  # noqa: E402
 from sim_core import ASSUME, RHO, Vehicle, simulate  # noqa: E402
 
 PARTS = HERE.parent / "design" / "parts"
-ARG = {a.split("=")[0]: (a.split("=") + [""])[1] for a in sys.argv[1:]}
-PLA = "--pla" in ARG
-SEALED = "--sealed" in ARG
-NOODLE_L = float(ARG.get("--noodle-len") or 320)
-NOODLE_HOLE = float(ARG.get("--noodle-hole") or 0)
-TRIM = "--no-trim" not in ARG
+
+
+def number(low, high):
+    def check(text):
+        value = float(text)
+        if not low <= value <= high:
+            raise argparse.ArgumentTypeError(f"must be from {low:g} to {high:g}")
+        return value
+    return check
+
+
+def assumption(text):
+    name, _, value = text.partition("=")
+    if name not in ASSUME:
+        raise argparse.ArgumentTypeError(f"no assumption called {name}. There are: {', '.join(ASSUME)}")
+    return name, float(value)
+
+
+def options(argv=None):
+    p = argparse.ArgumentParser(description="Simulates the Aqua Bots ROV: does it float, sit level, and drive straight?")
+    p.add_argument("--pla", action="store_true", help="PLA instead of PETG")
+    p.add_argument("--sealed", action="store_true", help="air stays in the 15 %% gyroid infill (default: flooded through drain holes)")
+    p.add_argument("--noodle-len", type=number(0, 1000), default=320.0, metavar="MM", help="pool noodle length (default 320)")
+    p.add_argument("--noodle-hole", type=number(0, 55), default=0.0, metavar="MM", help="hole down the middle of the noodle (default 0: solid)")
+    p.add_argument("--no-trim", action="store_true", help="motors exactly as wired (v13 original settings)")
+    p.add_argument("--set", type=assumption, action="append", default=[], metavar="NAME=VALUE",
+                   help="use your own measurement, such as pump_motor_kg=0.32 (names: ASSUME in sim_core.py)")
+    p.add_argument("--float", action="store_true", help="only the weight, the float and the noodle length; takes seconds")
+    p.add_argument("--json", action="store_true", help="also print the numbers as JSON")
+    return p.parse_args(argv)
+
+
+ARG = options(sys.argv[1:] if __name__ == "__main__" else [])
+ASSUME.update(ARG.set)
+PLA, SEALED, TRIM = ARG.pla, ARG.sealed, not ARG.no_trim
+NOODLE_L, NOODLE_HOLE = ARG.noodle_len, ARG.noodle_hole
 DENSITY = 1.24 if PLA else 1.27
-# Bambu Studio, 15 % gyroid, 3 walls, 4 top/bottom layers (print/process_gyroid.json), model only
+# Bambu Studio, 15 % gyroid, 3 walls, 4 top/bottom layers (print/process.json), model only
 WEIGHT_G = {"frame": 216.36, "pod": 100.86, "skid": 169.08} if PLA else {"frame": 213.06, "pod": 99.33, "skid": 166.51}
 SKID_PLASTIC_CM3 = 380.0      # the skid as modelled (100 % infill weighed 483 g PETG in the slicer)
 NOODLE_DENSITY = 0.030        # pool noodle foam, g/cm3
@@ -135,43 +163,75 @@ def build():
     return V
 
 
+def turned(deg, axis):
+    a = math.radians(deg) / 2
+    q = [math.cos(a), 0, 0, 0]
+    q[axis] = math.sin(a)
+    return tuple(q)
+
+
+# name: (commands, seconds, starting attitude)
+RUNS = {
+    "rest": ({}, 30, turned(0, 1)),
+    "forward": ({"surge": 1}, 25, turned(0, 1)),
+    "reverse": ({"surge": -1}, 25, turned(0, 1)),
+    "up": ({"heave": 1}, 25, turned(0, 1)),
+    "down": ({"heave": -1}, 25, turned(0, 1)),
+    "spin": ({"yaw": 1}, 25, turned(0, 1)),
+    "turn": ({"surge": 1, "yaw": 0.5}, 25, turned(0, 1)),
+    "tilt 40%": ({"pitch": 0.4}, 15, turned(0, 1)),
+    "tilt 100%": ({"pitch": 1.0}, 15, turned(0, 1)),
+    "on its side": ({}, 20, turned(90, 1)),
+    "upside down": ({}, 20, turned(178, 1)),
+    "nose down 90 deg": ({}, 20, turned(90, 2)),
+}
+
+
+def one_run(V, design, name):
+    DESIGN.update(design)      # a new process starts with the defaults
+    sim.mix = mix
+    cmd, seconds, q0 = RUNS[name]
+    return simulate(V, lambda t: cmd, seconds, q0=q0)
+
+
 def main():
     V = build()
     net = (V.V * RHO - V.m) * 1000
     print(f"=== {'PLA' if PLA else 'PETG'}, 15 % gyroid parts {'SEALED (air trapped)' if SEALED else 'FLOODED (drain holes)'}, "
           f"noodle 56 x {NOODLE_L:.0f} mm{f' with {NOODLE_HOLE:.0f} mm hole' if NOODLE_HOLE else ''}, "
           f"{'trim: new frame' if TRIM else 'no trim (v13 settings)'} ===")
+    for name, value in ARG.set:
+        print(f"with {name} = {value:g}")
     print(f"mass in air {V.m*1000:.0f} g; net {net:+.0f} g ({'floats up' if net > 0 else 'SINKS'})")
     print(f"centre of buoyancy {V.cb[2]-V.cg[2]:.1f} mm above the centre of gravity, {V.cb[0]-V.cg[0]:+.1f} mm ahead")
     per_mm = math.pi / 4 * (56 ** 2 - NOODLE_HOLE ** 2) / 1000 * (1 - NOODLE_DENSITY)
     print(f"noodle: each 1 mm = {per_mm:.2f} g of lift; for +15 g change the length by {(15 - net) / per_mm:+.0f} mm")
-    r = simulate(V, lambda t: {}, 30)[-1]
+    basics = {"net_g": float(net), "mass_g": V.m * 1000, "BG_mm": float(V.cb[2] - V.cg[2])}
+    if ARG.float:
+        return {**basics, "noodle_mm": NOODLE_L + (15 - net) / per_mm}
+    with ProcessPoolExecutor() as pool:
+        logs = dict(zip(RUNS, pool.map(one_run, [V] * len(RUNS), [DESIGN] * len(RUNS), RUNS)))
+    last = {name: log[-1] for name, log in logs.items()}
+    r = last["rest"]
     print(f"at rest: roll {r[10]:+.1f} deg, pitch {r[11]:+.1f} deg, drifting {r[6]*100:+.1f} cm/s (+ = up)")
-    res = {}
-    f = simulate(V, lambda t: {"surge": 1}, 25)[-1]; res.update(fwd=f[4], fwd_pitch=f[11])
-    b = simulate(V, lambda t: {"surge": -1}, 25)[-1]; res.update(rev=-b[4], rev_pitch=b[11])
-    u = simulate(V, lambda t: {"heave": 1}, 25)[-1]; res.update(up=u[6], up_pitch=u[11])
-    d = simulate(V, lambda t: {"heave": -1}, 25)[-1]; res.update(down=-d[6], down_pitch=d[11])
-    y = simulate(V, lambda t: {"yaw": 1}, 25)[-1]; res.update(spin=abs(y[9]))
-    t = simulate(V, lambda t: {"surge": 1, "yaw": 0.5}, 25)[-1]; res.update(turn_radius=abs(t[4] / math.radians(t[9])))
+    f, b, u, d, t = (last[k] for k in ("forward", "reverse", "up", "down", "turn"))
+    res = {"fwd": f[4], "fwd_pitch": f[11], "rev": -b[4], "rev_pitch": b[11], "up": u[6], "up_pitch": u[11],
+           "down": -d[6], "down_pitch": d[11], "spin": abs(last["spin"][9]), "turn_radius": abs(t[4] / math.radians(t[9]))}
     print("forward {fwd:.2f} m/s (tilt {fwd_pitch:+.1f} deg) | reverse {rev:.2f} m/s ({rev_pitch:+.1f}) | up {up:.2f} m/s "
           "({up_pitch:+.1f}) | down {down:.2f} m/s ({down_pitch:+.1f}) | spin {spin:.0f} deg/s | turn radius {turn_radius:.2f} m"
           .format(**res))
-    for p in (0.4, 1.0):
-        lg = simulate(V, lambda t: {"pitch": p}, 15)
+    for p in ("40%", "100%"):
+        lg = logs["tilt " + p]
         late = [row[11] for row in lg if row[0] > 10]
         flips = max(abs(row[10]) for row in lg) > 120 or max(abs(x) for x in late) > 85
-        print(f"tilt stick {p:.0%}: " + ("FLIPS OVER" if flips else f"holds {abs(np.mean(late)):.0f} deg"))
-    for name, ang, ax in (("on its side", 90, 1), ("upside down", 178, 1), ("nose down 90 deg", 90, 2)):
-        a = math.radians(ang) / 2
-        q0 = (math.cos(a), math.sin(a), 0, 0) if ax == 1 else (math.cos(a), 0, math.sin(a), 0)
-        lg = simulate(V, lambda t: {}, 20, q0=q0)
-        tu = next((row[0] for row in lg if abs(row[10]) < 10 and abs(row[11]) < 10), None)
-        print(f"released {name}: " + (f"upright after {tu:.1f} s" if tu else "DOES NOT RIGHT ITSELF (20 s)"))
-    return {"net_g": net, "mass_g": V.m * 1000, "BG_mm": float(V.cb[2] - V.cg[2]), **{k: float(v) for k, v in res.items()}}
+        print(f"tilt stick {p}: " + ("FLIPS OVER" if flips else f"holds {abs(np.mean(late)):.0f} deg"))
+    for name in ("on its side", "upside down", "nose down 90 deg"):
+        tu = next((row[0] for row in logs[name] if abs(row[10]) < 10 and abs(row[11]) < 10), None)
+        print(f"released {name}: " + (f"upright after {tu:.1f} s" if tu is not None else "DOES NOT RIGHT ITSELF (20 s)"))
+    return {**basics, **{k: float(v) for k, v in res.items()}}
 
 
 if __name__ == "__main__":
     out = main()
-    if "--json" in ARG:
+    if ARG.json:
         print(json.dumps(out))

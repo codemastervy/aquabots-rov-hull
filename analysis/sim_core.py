@@ -164,6 +164,19 @@ def mix(cmd):
     return {r: v / k for r, v in out.items()}
 
 
+def _drag_tables(veh):
+    """All drag patches of one axis in one table: (axis, the other two axes, their lever arms, force factor)."""
+    out = []
+    for axis in range(3):
+        rows = [(P, a, cd) for ax, P, a, cd in veh.drag if ax == axis]
+        if rows:
+            i, j = (axis + 1) % 3, (axis + 2) % 3
+            P = np.concatenate([r[0] for r in rows])
+            k = np.concatenate([np.full(len(r[0]), -0.5 * RHO * r[2] * r[1]) for r in rows])
+            out.append((axis, (i, j), P[:, i].copy(), P[:, j].copy(), k))
+    return out
+
+
 def simulate(veh, cmd_fn, T, q0=(1, 0, 0, 0), dt=0.004, ballast_kg=0.0):
     v = np.zeros(3); w = np.zeros(3); q = np.array(q0, float); q /= np.linalg.norm(q)
     pos = np.zeros(3); thrust = {r: 0.0 for *_, r in veh.thr}
@@ -171,6 +184,7 @@ def simulate(veh, cmd_fn, T, q0=(1, 0, 0, 0), dt=0.004, ballast_kg=0.0):
     Irot = veh.I + veh.IA; Iinv = np.linalg.inv(Irot)
     rB = (veh.cb - veh.cg) * 1e-3
     W = veh.m * G; Bf = veh.V * RHO * G
+    drag = _drag_tables(veh)
     log = []
     steps = int(T / dt)
     for n in range(steps):
@@ -186,12 +200,13 @@ def simulate(veh, cmd_fn, T, q0=(1, 0, 0, 0), dt=0.004, ballast_kg=0.0):
             thrust[role] += (target - thrust[role]) * dt / veh.tau
             f = thrust[role] * d
             F = F + f; M = M + np.cross(p, f)
-        for axis, P, a, cd in veh.drag:
-            u = v[axis] + (np.cross(w, P))[:, axis]
-            f = -0.5 * RHO * cd * a * u * np.abs(u)
+        for axis, (i, j), pi, pj, k in drag:
+            # speed of each patch along the axis; for x: v_x + w_y z - w_z y, and so on round
+            u = v[axis] + w[i] * pj - w[j] * pi
+            f = k * u * np.abs(u)
             F[axis] += f.sum()
-            fv = np.zeros((len(P), 3)); fv[:, axis] = f
-            M = M + np.cross(P, fv).sum(0)
+            M[i] += pj @ f
+            M[j] -= pi @ f
         # rigid body (body frame, origin at CG)
         vdot = (F - np.cross(w, veh.m_inertial * v)) / Mlin
         wdot = Iinv @ (M - np.cross(w, Irot @ w))
