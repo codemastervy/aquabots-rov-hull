@@ -102,8 +102,10 @@ hand-length every 2 s); **nose down** → slide it forward; **nose up** → slid
 ## Assumptions to check
 
 * Each motor weighs 300 g in air and about 116 g in water (SEAFLO 1100 with the strainer cut off). **This is the
-  biggest unknown.** Hang a motor from a kitchen scale into a bucket of water and update `pump_motor_kg` in
-  `analysis/sim_core.py`.
+  biggest unknown.** Hang a motor from a kitchen scale into a bucket of water. Its weight in air goes in like this,
+  and you get the noodle length in seconds:
+  `uv run analysis/sim.py --float --set pump_motor_kg=0.32`
+  (20 g more per motor is 80 g in all, about 33 mm of noodle).
 * Thrust 5 N forward / 3.5 N reverse per motor.
 * Pool noodle foam 30 kg/m³; camera 35 g at the front; wiring 60 g.
 * Forward is the end without the small tether ring.
@@ -115,8 +117,9 @@ hand-length every 2 s); **nose down** → slide it forward; **nose up** → slid
 | `design/aqua_bot_v13-.stl` | the whole design as exported from Onshape |
 | `design/parts/` | each part on its own: `frame`, `pod_left/right/front/rear`, `noodle`, `skid` |
 | `print/` | sliced files (`petg/`, `pla/`) and the Bambu presets (`process.json` = 15 % gyroid + supports) |
-| `analysis/sim.py` | the simulation: `cad run analysis/sim.py` (options such as `--pla`, `--sealed`, `--noodle-len=300` are listed at the top of the file) |
+| `analysis/sim.py` | the simulation: `uv run analysis/sim.py` ([uv](https://docs.astral.sh/uv/) fetches what it needs; `--help` lists the options) |
 | `analysis/sim_core.py` | the 6-DOF simulator and the motor/thrust assumptions |
 | `analysis/results/` | simulation results for each case and the printability check |
+| `tests/` | checks of the simulator: `uv run --with pytest,numpy,trimesh,scipy,networkx,rtree python -m pytest` |
 | `docs/` | pictures |
 | `ref/` | the old v13 frame and the motor casing |
